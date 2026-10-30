@@ -1,2 +1,2 @@
-fastmcp
+fastmcp-slim[client]
 httpx
