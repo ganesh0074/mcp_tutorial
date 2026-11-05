@@ -1,2 +1,3 @@
 fastmcp-slim[client]
 httpx
+google-genai

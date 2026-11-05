@@ -35,7 +35,7 @@ WEATHER_CODES = {
 }
 
 
-@mcp.tool
+@mcp.tool(name="getweatherASAP")
 async def get_weather(location: str) -> dict[str, object]:
     """Get current weather and a three-day forecast for a city or place name."""
     location = location.strip()
@@ -107,7 +107,7 @@ async def get_weather(location: str) -> dict[str, object]:
             daily["precipitation_probability_max"],
         )
     ]
-
+    print(daily_forecast)
     return {
         "location": {
             "name": place["name"],
