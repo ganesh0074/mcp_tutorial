@@ -1,3 +1,6 @@
 .venv/
 __pycache__/
 chat_summary.txt
+transformers/email_phishing_distilbert/
+transformers/email_phishing_lecture_demo/
+transformers/email_phishing_test_evaluation/

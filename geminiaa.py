@@ -1,8 +1,9 @@
 import asyncio
+import argparse
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -374,11 +375,24 @@ async def run_chat_turn(
     mcp: Client,
     gemini: Any,
     gemini_tools: list[types.Tool],
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    select_location: Callable[[list[str]], Awaitable[str | None]] | None = None,
 ) -> str:
+    def emit(event: str, **data: Any) -> None:
+        if on_event is not None:
+            on_event(event, data)
+
+    async def choose_location(candidates: list[str]) -> str | None:
+        if select_location is not None:
+            emit("location_choice", candidates=candidates)
+            return await select_location(candidates)
+        return choose_weather_location(candidates)
+
     history.append(types.Content(role="user", parts=[types.Part(text=prompt)]))
     unmatched_location_failures = 0
 
-    for _ in range(MAX_TOOL_ROUNDS):
+    for round_number in range(1, MAX_TOOL_ROUNDS + 1):
+        emit("model_start", model=MODEL, round=round_number)
         response = await gemini.models.generate_content(
             model=MODEL,
             contents=history,
@@ -403,6 +417,20 @@ async def run_chat_turn(
                 tools=gemini_tools,
             ),
         )
+        response_content = (
+            response.candidates[0].content
+            if response.candidates and response.candidates[0].content is not None
+            else None
+        )
+        calls = [
+            {
+                "name": part.function_call.name,
+                "arguments": dict(part.function_call.args or {}),
+            }
+            for part in (response_content.parts or [])
+            if part.function_call is not None
+        ] if response_content else []
+        emit("model_response", text=response.text, tool_calls=calls)
         if not response.candidates or response.candidates[0].content is None:
             raise RuntimeError("Gemini returned no candidate content.")
 
@@ -425,6 +453,8 @@ async def run_chat_turn(
                 function_call.name == WEATHER_TOOL_NAME
                 and unmatched_location_failures >= MAX_LOCATION_NOT_FOUND_ERRORS
             ):
+                tool_args = dict(function_call.args or {})
+                emit("tool_start", name=function_call.name, arguments=tool_args)
                 tool_result = {
                     "is_error": True,
                     "result": (
@@ -432,6 +462,7 @@ async def run_chat_turn(
                         "Ask the user to clarify the intended location."
                     ),
                 }
+                emit("tool_result", name=function_call.name, **tool_result)
             else:
                 tool_args = dict(function_call.args or {})
                 if function_call.name == WEATHER_TOOL_NAME:
@@ -440,13 +471,24 @@ async def run_chat_turn(
                         raise RuntimeError(
                             "Gemini called the weather tool without a location."
                         )
+                    emit(
+                        "model_start",
+                        model=MODEL,
+                        purpose="Resolve the requested location",
+                    )
                     normalized_location, candidates = await normalize_weather_location(
                         prompt,
                         proposed_location,
                         gemini,
                     )
+                    emit(
+                        "model_response",
+                        purpose="Resolve the requested location",
+                        location=normalized_location,
+                        candidates=candidates,
+                    )
                     if not normalized_location:
-                        normalized_location = choose_weather_location(candidates) or ""
+                        normalized_location = await choose_location(candidates) or ""
                     if not normalized_location:
                         result_content = "The user cancelled location selection."
                         tool_result = {
@@ -465,10 +507,21 @@ async def run_chat_turn(
                         continue
                     tool_args["location"] = normalized_location
 
+                emit(
+                    "tool_start",
+                    name=function_call.name,
+                    arguments=tool_args,
+                )
                 is_tool_error, result_content = await call_mcp_tool(
                     mcp,
                     function_call.name,
                     tool_args,
+                )
+                emit(
+                    "tool_result",
+                    name=function_call.name,
+                    is_error=is_tool_error,
+                    result=result_content,
                 )
                 is_location_not_found = (
                     function_call.name == WEATHER_TOOL_NAME
@@ -480,20 +533,43 @@ async def run_chat_turn(
                     unmatched_location_failures += 1
                     if unmatched_location_failures == 1:
                         failed_location = str(tool_args.get("location", ""))
+                        emit(
+                            "model_start",
+                            model=MODEL,
+                            purpose="Correct the requested location",
+                        )
                         corrected_location, candidates = await normalize_weather_location(
                             prompt,
                             failed_location,
                             gemini,
                             lookup_failed=True,
                         )
+                        emit(
+                            "model_response",
+                            purpose="Correct the requested location",
+                            location=corrected_location,
+                            candidates=candidates,
+                        )
                         if not corrected_location:
-                            corrected_location = choose_weather_location(candidates) or ""
+                            corrected_location = await choose_location(candidates) or ""
                         if corrected_location and corrected_location != failed_location:
                             tool_args["location"] = corrected_location
+                            emit(
+                                "tool_start",
+                                name=function_call.name,
+                                arguments=tool_args,
+                                retry=True,
+                            )
                             is_tool_error, result_content = await call_mcp_tool(
                                 mcp,
                                 function_call.name,
                                 tool_args,
+                            )
+                            emit(
+                                "tool_result",
+                                name=function_call.name,
+                                is_error=is_tool_error,
+                                result=result_content,
                             )
                 tool_result = {
                     "is_error": is_tool_error,
@@ -540,6 +616,7 @@ async def chat() -> None:
         async with google_client.aio as gemini:
             async with Client(MCP_SERVER_URL) as mcp:
                 gemini_tools = get_mcp_tools(await mcp.list_tools())
+                print("Welcome to the Gemini chat interface.",gemini_tools)
                 print("Chat ready. Type /exit to quit.")
                 while True:
                     try:
@@ -563,4 +640,16 @@ async def chat() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(chat())
+    parser = argparse.ArgumentParser(description="Chat with Gemini and MCP tools.")
+    parser.add_argument(
+        "--ui",
+        action="store_true",
+        help="open the local browser-based flow viewer",
+    )
+    args = parser.parse_args()
+    if args.ui:
+        from web_ui import run
+
+        run()
+    else:
+        asyncio.run(chat())
